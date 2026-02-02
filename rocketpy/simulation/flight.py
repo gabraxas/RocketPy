@@ -765,6 +765,15 @@ class Flight:
                                 "parachute_added_mass_coefficient",
                                 added_mass_coefficient,
                             ),
+                            lambda self,
+                            initial_volume=parachute.initial_volume: setattr(
+                                self,
+                                "parachute_volume",
+                                initial_volume,
+                            ),
+                            lambda self: delattr(self, "__t0")
+                            if hasattr(self, "__t0")
+                            else None,
                         ]
                         self.flight_phases.add_phase(
                             node.t + parachute.lag,
@@ -987,6 +996,12 @@ class Flight:
                     "parachute_added_mass_coefficient",
                     added_mass_coefficient,
                 ),
+                lambda self, initial_volume=parachute.initial_volume: setattr(
+                    self,
+                    "parachute_volume",
+                    initial_volume,
+                ),
+                lambda self: delattr(self, "__t0") if hasattr(self, "__t0") else None,
             ]
             self.flight_phases.add_phase(
                 node.t + parachute.lag,
@@ -1393,6 +1408,12 @@ class Flight:
                     "parachute_added_mass_coefficient",
                     added_mass_coefficient,
                 ),
+                lambda self, initial_volume=parachute.initial_volume: setattr(
+                    self,
+                    "parachute_volume",
+                    initial_volume,
+                ),
+                lambda self: delattr(self, "__t0") if hasattr(self, "__t0") else None,
             ]
             self.flight_phases.add_phase(
                 overshootable_node.t + parachute.lag,
@@ -2702,30 +2723,60 @@ class Flight:
         # Get the mass of the rocket
         mp = self.rocket.dry_mass
 
-        # to = 1.2
-        # eta = 1
-        # Rdot = (6 * R * (1 - eta) / (1.2**6)) * (
-        #     (1 - eta) * t**5 + eta * (to**3) * (t**2)
-        # )
-        # Rdot = 0
-
-        # tf = 8 * nominal diameter / velocity at line stretch
-
-        # Calculate added mass
-        ma = (
-            self.parachute_added_mass_coefficient
-            * rho
-            * (2 / 3)
-            * np.pi
-            * self.parachute_radius**2
-            * self.parachute_height
-        )
-
         # Calculate freestream speed
         freestream_x = vx - wind_velocity_x
         freestream_y = vy - wind_velocity_y
         freestream_z = vz
         free_stream_speed = (freestream_x**2 + freestream_y**2 + freestream_z**2) ** 0.5
+
+        # Initialize parachute geometrical parameters
+        inflated_radius = min(self.parachute_radius, (
+            (3 * self.parachute_volume * self.parachute_radius)
+            / (2 * math.pi * self.parachute_height)
+        ) ** (1 / 3))
+        inflated_height = (
+            inflated_radius * self.parachute_height / self.parachute_radius
+        )
+
+        # Calculate the surface area of the parachute
+        if self.parachute_radius == self.parachute_height:
+            surface_area = math.pi * inflated_radius**2 * 2
+        elif self.parachute_radius > self.parachute_height:
+            e = math.sqrt(1 - (inflated_height**2) / (inflated_radius**2))
+            surface_area = (
+                math.pi * inflated_radius**2 * (1 + (1 - e**2) / e * math.atanh(e))
+            )
+        else:
+            e = math.sqrt(1 - (inflated_radius**2) / (inflated_height**2))
+            surface_area = (
+                math.pi
+                * inflated_radius**2
+                * (1 + inflated_height / (e * inflated_radius) * math.asin(e))
+            )
+
+        # Calculate volume flow of air into parachute
+        volume_flow = (
+            freestream_z  # considering parachute as vertical
+            * (
+                (math.pi * inflated_radius**2)
+                - (self.parachute_porosity * surface_area)
+            )
+        )
+
+        # Getting time step
+        self.__t0 = getattr(self, "t0", t)
+        t1 = t
+        dt = t1 - self.__t0
+
+        # Integrating parachute volume
+        max_volume = (2 / 3) * math.pi * self.parachute_radius**2 * self.parachute_height
+        self.parachute_volume = min(self.parachute_volume + volume_flow * dt, max_volume)
+
+        # Dragged air mass
+        ma = self.parachute_volume * rho
+
+        # Moving time step
+        self.__t0 = t1
 
         # Determine drag force
         pseudo_drag = -0.5 * rho * self.parachute_cd_s * free_stream_speed
