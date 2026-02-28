@@ -1,4 +1,5 @@
 # pylint: disable=too-many-lines
+import inspect
 import math
 import warnings
 from copy import deepcopy
@@ -96,6 +97,12 @@ class Flight:
         trigger function evaluation points and then interpolation is used to
         calculate them and feed the triggers. Can greatly improve run
         time in some cases.
+    Note
+    ----
+    Calculating the derivative `u_dot` inside parachute trigger checks will
+    cause additional calls to the equations of motion (extra physics
+    evaluations). This increases CPU cost but enables realistic avionics
+    algorithms that rely on accelerometer data.
     Flight.terminate_on_apogee : bool
         Whether to terminate simulation when rocket reaches apogee.
     Flight.solver : scipy.integrate.LSODA
@@ -503,6 +510,7 @@ class Flight:
         name="Flight",
         equations_of_motion="standard",
         ode_solver="LSODA",
+        acceleration_noise_function=None,
         simulation_mode="6 DOF",
         weathercock_coeff=0.0,
     ):
@@ -627,6 +635,13 @@ class Flight:
         self.equations_of_motion = equations_of_motion
         self.simulation_mode = simulation_mode
         self.ode_solver = ode_solver
+        # Function that returns accelerometer noise vector [ax_noise, ay_noise, az_noise]
+        # It should be a callable that returns an array-like of length 3.
+        self.acceleration_noise_function = (
+            acceleration_noise_function
+            if acceleration_noise_function is not None
+            else (lambda: np.zeros(3))
+        )
         self.weathercock_coeff = weathercock_coeff
 
         # Controller initialization
@@ -726,11 +741,14 @@ class Flight:
                     ) = self.__calculate_and_save_pressure_signals(
                         parachute, node.t, self.y_sol[2]
                     )
-                    if parachute.triggerfunc(
+                    if self._evaluate_parachute_trigger(
+                        parachute,
                         noisy_pressure,
                         height_above_ground_level,
                         self.y_sol,
                         self.sensors,
+                        phase.derivative,
+                        self.t,
                     ):
                         # Remove parachute from flight parachutes
                         self.parachutes.remove(parachute)
@@ -947,6 +965,7 @@ class Flight:
                 height_above_ground_level,
                 self.y_sol,
                 self.sensors,
+                None,  # u_dot not computed in non-overshoot path
             ):
                 continue  # Check next parachute
 
@@ -1357,6 +1376,7 @@ class Flight:
                 height_above_ground_level,
                 overshootable_node.y_sol,
                 self.sensors,
+                None,  # u_dot not computed in overshoot path
             ):
                 continue  # Check next parachute
 
@@ -1456,6 +1476,80 @@ class Flight:
         )
 
         return noisy_pressure, height_above_ground_level
+
+    def _evaluate_parachute_trigger(
+        self, parachute, pressure, height, y, sensors, derivative_func, t
+    ):
+        """Evaluate parachute trigger, passing both sensors and u_dot to wrapper.
+
+        This helper preserves backward compatibility with existing trigger
+        signatures. The wrapper in Parachute always expects (p, h, y, sensors, u_dot)
+        and Flight computes u_dot only when the trigger requests it (optimization).
+
+        Parameters
+        ----------
+        parachute : Parachute
+            Parachute object.
+        pressure : float
+            Noisy pressure value passed to trigger.
+        height : float
+            Height above ground level passed to trigger.
+        y : array
+            State vector at evaluation time.
+        sensors : list
+            Sensors list passed to trigger.
+        derivative_func : callable
+            Function to compute derivatives: derivative_func(t, y)
+        t : float
+            Time at which to evaluate derivatives.
+
+        Returns
+        -------
+        bool
+            True if trigger condition met, False otherwise.
+        """
+        triggerfunc = parachute.triggerfunc
+
+        # Check wrapper metadata for expectations
+        expects_udot = getattr(triggerfunc, "_expects_udot", False)
+        expects_sensors = getattr(triggerfunc, "_expects_sensors", True)
+
+        # Fallback: inspect original trigger signature if metadata missing
+        if not expects_udot and not expects_sensors:
+            trig_original = getattr(parachute, "trigger", None)
+            if callable(trig_original):
+                try:
+                    sig = inspect.signature(trig_original)
+                    params = list(sig.parameters.keys())
+                    acc_names = {"u_dot", "udot", "acc", "acceleration"}
+                    expects_udot = any(p.lower() in acc_names for p in params[3:])
+                    expects_sensors = any(p.lower() == "sensors" for p in params[3:])
+                except (ValueError, TypeError):
+                    expects_udot = False
+                    expects_sensors = True
+
+        # Compute u_dot only if needed (performance optimization)
+        u_dot = None
+        if expects_udot:
+            try:
+                u_dot = np.array(derivative_func(t, y), dtype=float)
+                # Inject accelerometer noise if configured
+                if hasattr(self, "acceleration_noise_function"):
+                    try:
+                        noise = np.asarray(self.acceleration_noise_function())
+                        if noise.size == 3:
+                            # u_dot layout: [vx, vy, vz, ax, ay, az, ...]
+                            u_dot[3:6] = u_dot[3:6] + noise
+                    except (ValueError, TypeError):
+                        # ignore noise errors and continue
+                        pass
+            except (ValueError, TypeError, RuntimeError):
+                # If u_dot computation fails, leave as None
+                u_dot = None
+
+        # Call the wrapper with both sensors and u_dot
+        # The wrapper will decide which args to pass to the user's function
+        return triggerfunc(pressure, height, y, sensors, u_dot)
 
     def __init_solution_monitors(self):
         # Initialize solution monitors
